@@ -38,3 +38,12 @@ config/local.tfvars
 *.tfstate
 .terraform.lock.hcl
 .DS_Store
+
+# fork 本地工具与开发产物（非上游条目；sync.sh 对 main 做 reset --hard 会清掉这一段）
+.codegraph/
+*.test
+coverage.out
+*.cover
+coverage.html
+*.pem
+*.key
