@@ -21,6 +21,8 @@ MAIN_REMOTE="${MAIN_REMOTE:-origin}"                    # 推送目标 remote(fo
 MAIN_BRANCH="${MAIN_BRANCH:-main}"                      # 主分支名
 DOCS_BRANCH="${DOCS_BRANCH:-adrian}"                    # 工作分支名(只在这条分支上做对齐)
 SYNC_MODE="${SYNC_MODE:-merge}"                         # merge(默认) | rebase
+CODEGRAPH_INDEX="${CODEGRAPH_INDEX:-auto}"               # auto(有 codegraph 才刷) | on(缺则 die) | off(完全不碰)
+IGNORE_DIRS=(".codegraph" ".progress")                  # 必须被 gitignore 覆盖的工具目录
 # ──────────────────────────────────────────────────────────────
 
 DRY_RUN=0
@@ -191,6 +193,52 @@ sync_work() {
   cleanup_backup                                     # 成功即清理; 失败则由 trap 保留供回滚
 }
 
+# 确保一个「工具目录名」被 gitignore 覆盖; 已忽略就什么都不做(幂等), 未忽略才追加。
+# 🚨 main 分支绝不改 .gitignore(reset --hard 会抹掉它), 只 warn; 其余分支才追加。
+# 这类目录可能出现在任意层级(实测 k3s: docs/sourceReader/.progress), 按名字搜出实际存在的路径逐个校验;
+# 一个都搜不到时退回查顶层, 保证「不存在也不预写」这条仍成立。
+ensure_ignored() {   # $1=目录名(如 .codegraph / .progress); 必须已 cd 到 git 根
+  local name="$1"
+  local cur; cur="$(git branch --show-current)"
+  if [[ "$cur" == "$MAIN_BRANCH" ]]; then
+    git check-ignore -q "$name/" 2>/dev/null || \
+      warn "$name/ 未被 gitignore 覆盖, 但当前分支是 $MAIN_BRANCH(reset --hard 会抹掉它): 请在 $DOCS_BRANCH 的 .gitignore 里加 $name/"
+    return
+  fi
+  local -a paths=()
+  while IFS= read -r p; do paths+=("$p"); done < <(find . -type d -name "$name" -not -path './.git/*' 2>/dev/null)
+  (( ${#paths[@]} == 0 )) && paths=("$name")        # 名字一个都没搜到: 退回顶层名, 下面的 -e 检查会跳过
+  local p missing=0
+  for p in "${paths[@]}"; do
+    git check-ignore -q "$p/" 2>/dev/null || missing=1
+  done
+  (( missing == 0 )) && return 0                    # 全部已忽略: 绝不重复追加(见坑 21)
+  p="${paths[0]}"
+  if [[ ! -e "$p" ]]; then
+    return                                          # 目录不存在: 无可暴露物, 不预写规则
+  fi
+  run bash -c 'printf "\n%s/\n" >> "$1"' _ "$PWD/.gitignore" "$name"
+  warn "$name/ 未被 gitignore 覆盖, 已在 $cur 的 .gitignore 追加 $name/(未提交)"
+}
+
+finalize_codegraph() {   # 只从成功路径调用; 绝不 die、绝不影响脚本退出码
+  [[ "$CODEGRAPH_INDEX" == "off" ]] && return
+  local d
+  for d in "${IGNORE_DIRS[@]}"; do
+    ensure_ignored "$d"
+  done
+  if ! command -v codegraph >/dev/null 2>&1; then
+    if [[ "$CODEGRAPH_INDEX" == "on" ]]; then die "CODEGRAPH_INDEX=on 但 PATH 上没有 codegraph"; fi
+    return
+  fi
+  run codegraph status
+  if [[ -d .codegraph ]]; then
+    run codegraph sync          # 增量
+  else
+    run codegraph init -y       # 首次全量; -y 免交互
+  fi
+}
+
 main() {
   cd_to_git_root
   [[ -n "$(git branch --show-current)" ]] || die "detached HEAD, 先切到分支"
@@ -201,6 +249,7 @@ main() {
   sync_work
   trap - EXIT
   restore_stash
+  finalize_codegraph
   log "同步完成, 结束停在 $DOCS_BRANCH"
 }
 

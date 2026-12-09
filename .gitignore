@@ -47,3 +47,5 @@ coverage.out
 coverage.html
 *.pem
 *.key
+
+.progress/
